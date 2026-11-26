@@ -1,0 +1,14 @@
+{
+  "id": "generic-v4l2",
+  "api_major": 1,
+  "transport": "native",
+  "driver": "v4l2",
+  "library": "/usr/lib/onekvm/video-backends/v4l2.so",
+  "capabilities": ["video", "hid", "msd"],
+  "video_codecs": ["auto", "h264"],
+  "video_formats": [
+    {"Width": 1920, "Height": 1080, "FPS": 60, "PixelFormat": "yuv420p"},
+    {"Width": 1280, "Height": 720, "FPS": 60, "PixelFormat": "yuv420p"},
+    {"Width": 640, "Height": 480, "FPS": 30, "PixelFormat": "yuv420p"}
+  ]
+}
