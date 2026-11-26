@@ -67,6 +67,8 @@ system-plugin 注册文件。
 加载。绑定编码器入口保持为 `NULL`。encoder 分配和 `source_snapshot` 已实现，
 因此 Recall 这类可选插件可以走与硬件后端相同的 v1 尾部 ABI。
 
+libx264 回退直接借出连续的 Annex-B 数据。调用方须在下一次编码器调用前使用或复制。
+
 ## 许可证
 
 本项目使用 GNU General Public License v2.0 或更高版本（因为链接了 libx264），

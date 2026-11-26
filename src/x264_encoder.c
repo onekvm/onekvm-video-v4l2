@@ -4,7 +4,6 @@
 #include "internal.h"
 
 #include <stdlib.h>
-#include <string.h>
 #include <x264.h>
 
 struct x264_encoder {
@@ -16,8 +15,6 @@ struct x264_encoder {
     int height;
     uint32_t pixel_format;
     bool force_keyframe;
-    uint8_t *packet;
-    size_t packet_capacity;
     int64_t pts;
 };
 
@@ -58,23 +55,6 @@ static bool copy_config(struct x264_encoder *encoder,
     encoder->config = *config;
     encoder->config.codec = onekvm_resolved_codec(config->codec);
     return true;
-}
-
-static int32_t ensure_packet(struct x264_encoder *encoder, size_t size, char *error,
-                             uint32_t error_capacity)
-{
-    uint8_t *packet;
-    if (encoder->packet_capacity >= size) {
-        return 0;
-    }
-    packet = realloc(encoder->packet, size);
-    if (packet == NULL) {
-        onekvm_set_error(error, error_capacity, "allocate H.264 packet: out of memory");
-        return -1;
-    }
-    encoder->packet = packet;
-    encoder->packet_capacity = size;
-    return 0;
 }
 
 static int32_t open_session(struct x264_encoder *encoder, int width, int height,
@@ -200,7 +180,6 @@ int32_t onekvm_x264_encoder_encode(void *opaque, const struct onekvm_video_frame
     int csp;
     size_t need;
     int y_size;
-    int i;
 
     if (encoder == NULL || frame == NULL || packet == NULL ||
         frame->struct_size < sizeof(*frame) || packet->struct_size < sizeof(*packet)) {
@@ -267,18 +246,9 @@ int32_t onekvm_x264_encoder_encode(void *opaque, const struct onekvm_video_frame
         packet->pts_ns = frame->pts_ns;
         return 0;
     }
-    if (ensure_packet(encoder, (size_t)frame_size, error, error_capacity) != 0) {
-        return -1;
-    }
-    {
-        size_t offset = 0;
-        for (i = 0; i < nal_count; i++) {
-            memcpy(encoder->packet + offset, nals[i].p_payload, (size_t)nals[i].i_payload);
-            offset += (size_t)nals[i].i_payload;
-        }
-        packet->data_size = offset;
-    }
-    packet->data = encoder->packet;
+    /* x264 returns contiguous NAL payloads valid until the next encode call. */
+    packet->data = nals[0].p_payload;
+    packet->data_size = (uint64_t)frame_size;
     packet->codec = ONEKVM_VIDEO_CODEC_H264;
     packet->key_frame = pic_out.b_keyframe ? 1u : 0u;
     packet->pts_ns = frame->pts_ns;
@@ -338,6 +308,5 @@ void onekvm_x264_encoder_destroy(void *opaque)
         return;
     }
     close_session(encoder);
-    free(encoder->packet);
     free(encoder);
 }

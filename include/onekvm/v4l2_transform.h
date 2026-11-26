@@ -13,6 +13,9 @@ struct onekvm_v4l2_transform_config {
     uint32_t left, top, crop_width, crop_height;
     uint32_t output_width, output_height;
     uint32_t colorspace, ycbcr_enc, quantization, xfer_func;
+    /* CAPTURE pixel format: 0 selects RGB565 (colour conversion). V4L2_PIX_FMT_YUYV
+     * keeps the source colour space and only scales. */
+    uint32_t output_pixel_format;
 };
 struct onekvm_v4l2_transform_frame {
     const uint8_t *data;
@@ -35,4 +38,8 @@ int onekvm_v4l2_transform_submit(struct onekvm_v4l2_transform *transform,
 int onekvm_v4l2_transform_receive(struct onekvm_v4l2_transform *transform,
     struct onekvm_v4l2_transform_frame *frame, uint32_t timeout_ms);
 void onekvm_v4l2_transform_release(struct onekvm_v4l2_transform *transform);
+/* Export the single CAPTURE buffer as a DMA-BUF (read-only, close-on-exec) so a
+ * hardware consumer such as a video encoder can read the output in place. The
+ * caller closes the descriptor; the buffer's lifetime stays with the transform. */
+int onekvm_v4l2_transform_export_output(struct onekvm_v4l2_transform *transform, int *dma_buf_fd);
 #endif

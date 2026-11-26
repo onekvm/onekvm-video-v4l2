@@ -74,6 +74,9 @@ stay `NULL`. Encoder allocation and `source_snapshot` are implemented so
 optional plugins such as Recall can use the same v1 tail ABI as hardware
 backends.
 
+The libx264 fallback lends the contiguous Annex-B data to the caller, which
+must consume or copy it before the next encoder call.
+
 ## License
 
 This project is licensed under the GNU General Public License v2.0 or later

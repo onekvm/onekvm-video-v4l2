@@ -54,7 +54,8 @@ static int format(int fd, unsigned type, uint32_t width, uint32_t height,
         .width = width, .height = height, .pixelformat = pixel,
         .field = V4L2_FIELD_NONE, .num_planes = 1,
         .colorspace = c->colorspace, .ycbcr_enc = c->ycbcr_enc,
-        .quantization = type == OUTPUT ? c->quantization : V4L2_QUANTIZATION_FULL_RANGE,
+        .quantization = type == OUTPUT || pixel == V4L2_PIX_FMT_YUYV ?
+            c->quantization : V4L2_QUANTIZATION_FULL_RANGE,
         .xfer_func = c->xfer_func, .plane_fmt[0].bytesperline = stride } };
     int ret = xioctl(fd, VIDIOC_S_FMT, fmt);
     if (ret) return ret;
@@ -97,7 +98,8 @@ int onekvm_v4l2_transform_create(const char *device,
         selection.r.width != c->crop_width || selection.r.height != c->crop_height) {
         ret = ret ? ret : -ENOTSUP; goto fail;
     }
-    ret = format(t->fd, CAPTURE, c->output_width, c->output_height, V4L2_PIX_FMT_RGB565, 0, c, &fmt);
+    ret = format(t->fd, CAPTURE, c->output_width, c->output_height,
+                 c->output_pixel_format ? c->output_pixel_format : V4L2_PIX_FMT_RGB565, 0, c, &fmt);
     if (ret) goto fail;
     t->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
     t->size = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
@@ -110,7 +112,11 @@ int onekvm_v4l2_transform_create(const char *device,
     t->slots = req.count < SOURCE_SLOTS ? req.count : SOURCE_SLOTS;
     if (!t->slots) { ret = -ENOMEM; goto fail; }
     req = (struct v4l2_requestbuffers){ .type = CAPTURE, .memory = V4L2_MEMORY_MMAP,
-        .count = 1, .flags = V4L2_MEMORY_FLAG_NON_COHERENT };
+        .count = 1, .flags = c->output_pixel_format == V4L2_PIX_FMT_YUYV ?
+            0 : V4L2_MEMORY_FLAG_NON_COHERENT };
+    /* YUYV output is consumed by hardware (e.g. VC8000E), which needs one
+     * physically contiguous buffer; RGB output is read by the CPU, so it is
+     * cacheable. */
     ret = xioctl(t->fd, VIDIOC_REQBUFS, &req);
     if (ret == -EINVAL) { req.flags = 0; ret = xioctl(t->fd, VIDIOC_REQBUFS, &req); }
     if (ret) goto fail;
@@ -225,4 +231,15 @@ int onekvm_v4l2_transform_receive(struct onekvm_v4l2_transform *t,
 
 void onekvm_v4l2_transform_release(struct onekvm_v4l2_transform *t) {
     if (t) t->held = 0;
+}
+
+int onekvm_v4l2_transform_export_output(struct onekvm_v4l2_transform *t, int *fd) {
+    if (!t || !fd) return -EINVAL;
+    if (t->failed) return t->failed;
+    struct v4l2_exportbuffer exp = { .type = CAPTURE, .index = 0,
+        .flags = O_RDONLY | O_CLOEXEC };
+    int ret = xioctl(t->fd, VIDIOC_EXPBUF, &exp);
+    if (ret) return ret;
+    *fd = exp.fd;
+    return 0;
 }
