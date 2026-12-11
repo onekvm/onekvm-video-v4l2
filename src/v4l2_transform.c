@@ -57,11 +57,21 @@ static int format(int fd, unsigned type, uint32_t width, uint32_t height,
         .quantization = type == OUTPUT || pixel == V4L2_PIX_FMT_YUYV ?
             c->quantization : V4L2_QUANTIZATION_FULL_RANGE,
         .xfer_func = c->xfer_func, .plane_fmt[0].bytesperline = stride } };
+    int convert = type == CAPTURE && c->output_colorspace;
+    if (convert) {
+        fmt->fmt.pix_mp.flags = V4L2_PIX_FMT_FLAG_SET_CSC;
+        fmt->fmt.pix_mp.colorspace = c->output_colorspace;
+        fmt->fmt.pix_mp.ycbcr_enc = c->output_ycbcr_enc;
+        fmt->fmt.pix_mp.quantization = c->output_quantization;
+    }
     int ret = xioctl(fd, VIDIOC_S_FMT, fmt);
     if (ret) return ret;
     if (fmt->fmt.pix_mp.width != width || fmt->fmt.pix_mp.height != height ||
         fmt->fmt.pix_mp.pixelformat != pixel || fmt->fmt.pix_mp.num_planes != 1 ||
-        (stride && fmt->fmt.pix_mp.plane_fmt[0].bytesperline != stride)) return -ENOTSUP;
+        (stride && fmt->fmt.pix_mp.plane_fmt[0].bytesperline != stride) ||
+        (convert && (fmt->fmt.pix_mp.colorspace != c->output_colorspace ||
+                     fmt->fmt.pix_mp.ycbcr_enc != c->output_ycbcr_enc ||
+                     fmt->fmt.pix_mp.quantization != c->output_quantization))) return -ENOTSUP;
     return 0;
 }
 
