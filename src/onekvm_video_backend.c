@@ -11,6 +11,7 @@
 #include <stdlib.h>
 
 #define ONEKVM_ENCODER_KIND_JPEG 3
+#define JPEG_PACKET_LIMIT ((4u << 20) - 1)
 
 struct v4l2_encoder {
     int kind;
@@ -24,7 +25,11 @@ struct v4l2_encoder {
     int32_t alloc_height;
     uint32_t alloc_pixel_format;
     uint8_t *jpeg_packet;
-    size_t jpeg_packet_size;
+    size_t jpeg_capacity;
+    int jpeg_width;
+    int jpeg_height;
+    int jpeg_quality_limit;
+    unsigned jpeg_quality_frames;
 };
 
 static pthread_mutex_t g_resource_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -37,6 +42,15 @@ static const struct onekvm_video_format_v1 kFormats[] = {
     {sizeof(struct onekvm_video_format_v1), 1280, 720, 60, ONEKVM_VIDEO_PIXEL_YUV420P, 0},
     {sizeof(struct onekvm_video_format_v1), 640, 480, 30, ONEKVM_VIDEO_PIXEL_YUV420P, 0},
 };
+
+static void encoder_release(struct v4l2_encoder *wrapper);
+
+static void configure_jpeg_encoder(struct v4l2_encoder *wrapper,
+                                   const struct onekvm_video_encoder_config_v1 *config)
+{
+    wrapper->kind = ONEKVM_ENCODER_KIND_JPEG;
+    wrapper->config = *config;
+}
 
 static int32_t encoder_create(const struct onekvm_video_encoder_config_v1 *config,
                               void **encoder, char *error, uint32_t error_capacity)
@@ -52,14 +66,22 @@ static int32_t encoder_create(const struct onekvm_video_encoder_config_v1 *confi
         onekvm_set_error(error, error_capacity, "invalid video encoder config");
         return -1;
     }
-    if (!onekvm_codec_supported(config->codec)) {
-        onekvm_set_error(error, error_capacity, "v4l2 encoder supports AUTO and H264 only");
+    if (!onekvm_codec_supported(config->codec) && config->codec != ONEKVM_VIDEO_CODEC_MJPEG) {
+        onekvm_set_error(error, error_capacity, "v4l2 encoder supports AUTO, H264 and MJPEG");
         return -1;
     }
     wrapper = calloc(1, sizeof(*wrapper));
     if (wrapper == NULL) {
         onekvm_set_error(error, error_capacity, "allocate encoder: out of memory");
         return -1;
+    }
+    if (config->codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        configure_jpeg_encoder(wrapper, config);
+        pthread_mutex_lock(&g_resource_lock);
+        g_active_jpeg++;
+        pthread_mutex_unlock(&g_resource_lock);
+        *encoder = wrapper;
+        return 0;
     }
     wrapper->config = *config;
     wrapper->config.codec = onekvm_resolved_codec(config->codec);
@@ -108,12 +130,36 @@ static int32_t encoder_reset(void *opaque, const struct onekvm_video_encoder_con
         onekvm_set_error(error, error_capacity, "encoder is closed");
         return -1;
     }
-    if (wrapper->kind == ONEKVM_ENCODER_KIND_JPEG) {
-        if (config == NULL || config->struct_size < sizeof(*config)) {
-            onekvm_set_error(error, error_capacity, "invalid video encoder config");
-            return -1;
+    if (config == NULL || config->struct_size < sizeof(*config) ||
+        (!onekvm_codec_supported(config->codec) && config->codec != ONEKVM_VIDEO_CODEC_MJPEG)) {
+        onekvm_set_error(error, error_capacity, "invalid video encoder config");
+        return -1;
+    }
+    uint32_t codec = config->codec;
+    if (wrapper->managed && wrapper->kind == ONEKVM_ENCODER_KIND_JPEG &&
+        codec == ONEKVM_VIDEO_CODEC_AUTO) {
+        codec = ONEKVM_VIDEO_CODEC_MJPEG;
+    }
+    if ((wrapper->kind == ONEKVM_ENCODER_KIND_JPEG) !=
+        (codec == ONEKVM_VIDEO_CODEC_MJPEG)) {
+        void *replacement;
+        int32_t status;
+
+        if (wrapper->managed) {
+            onekvm_set_error(error, error_capacity, "cannot change the codec of a managed encoder");
+            return ONEKVM_VIDEO_RESOURCE_UNSUPPORTED;
         }
-        wrapper->config = *config;
+        status = encoder_create(config, &replacement, error, error_capacity);
+        if (status != 0) {
+            return status;
+        }
+        encoder_release(wrapper);
+        *wrapper = *(struct v4l2_encoder *)replacement;
+        free(replacement);
+        return 0;
+    }
+    wrapper->config = *config;
+    if (wrapper->kind == ONEKVM_ENCODER_KIND_JPEG) {
         wrapper->config.codec = ONEKVM_VIDEO_CODEC_MJPEG;
         return 0;
     }
@@ -121,12 +167,6 @@ static int32_t encoder_reset(void *opaque, const struct onekvm_video_encoder_con
         onekvm_set_error(error, error_capacity, "encoder is closed");
         return -1;
     }
-    if (config == NULL || config->struct_size < sizeof(*config) ||
-        !onekvm_codec_supported(config->codec)) {
-        onekvm_set_error(error, error_capacity, "invalid video encoder config");
-        return -1;
-    }
-    wrapper->config = *config;
     wrapper->config.codec = onekvm_resolved_codec(config->codec);
     if (wrapper->kind == ONEKVM_ENCODER_KIND_M2M) {
         if (m2m_encoder_reset(wrapper->impl, config, error, error_capacity) == 0) {
@@ -152,29 +192,66 @@ static int32_t encoder_encode(void *opaque, const struct onekvm_video_frame_v1 *
     }
     if (wrapper->kind == ONEKVM_ENCODER_KIND_JPEG) {
         size_t written = 0;
-        uint8_t *buffer;
+        size_t expected;
         int32_t status;
-        int quality;
 
         if (frame == NULL || packet == NULL || frame->data == NULL ||
             frame->struct_size < sizeof(*frame) || packet->struct_size < sizeof(*packet)) {
             onekvm_set_error(error, error_capacity, "invalid JPEG encode request");
             return ONEKVM_VIDEO_RESOURCE_INVALID;
         }
-        quality = 55 + (int)(onekvm_clamp_quality(wrapper->config.quality_factor) * 35.0);
-        buffer = realloc(wrapper->jpeg_packet, 2u << 20);
-        if (buffer == NULL) {
-            onekvm_set_error(error, error_capacity, "allocate JPEG packet");
-            return ONEKVM_VIDEO_RESOURCE_NO_MEMORY;
+        if (frame->width > UINT16_MAX || frame->height > UINT16_MAX) {
+            onekvm_set_error(error, error_capacity, "JPEG dimensions are out of range");
+            return ONEKVM_VIDEO_RESOURCE_INVALID;
         }
-        wrapper->jpeg_packet = buffer;
-        status = onekvm_jpeg_encode_yuv(frame->pixel_format, frame->data, frame->width,
-                                        frame->height, quality, buffer, 2u << 20, &written,
-                                        error, error_capacity);
+        expected = onekvm_yuv420_size(frame->width, frame->height);
+        if (expected == 0 || frame->data_size < expected) {
+            onekvm_set_error(error, error_capacity, "JPEG input frame is too small");
+            return ONEKVM_VIDEO_RESOURCE_INVALID;
+        }
+        /* Two bytes per pixel plus header space. Tight and Web multipart
+         * share the packet, so respect the smaller transport limit. */
+        const uint64_t budget = (uint64_t)frame->width * frame->height * 2 + 4096;
+        const size_t capacity = budget < JPEG_PACKET_LIMIT ? budget : JPEG_PACKET_LIMIT;
+        if (capacity > wrapper->jpeg_capacity) {
+            uint8_t *new_packet = realloc(wrapper->jpeg_packet, capacity);
+            if (new_packet == NULL) {
+                onekvm_set_error(error, error_capacity, "allocate JPEG packet");
+                return ONEKVM_VIDEO_RESOURCE_NO_MEMORY;
+            }
+            wrapper->jpeg_packet = new_packet;
+            wrapper->jpeg_capacity = capacity;
+        }
+        if (frame->width != wrapper->jpeg_width || frame->height != wrapper->jpeg_height) {
+            wrapper->jpeg_width = frame->width;
+            wrapper->jpeg_height = frame->height;
+            wrapper->jpeg_quality_limit = 90;
+            wrapper->jpeg_quality_frames = 0;
+        }
+        const int requested =
+            55 + (int)(onekvm_clamp_quality(wrapper->config.quality_factor) * 35.0);
+        int quality = requested < wrapper->jpeg_quality_limit
+            ? requested : wrapper->jpeg_quality_limit;
+
+        for (;;) {
+            status = onekvm_jpeg_encode_yuv(frame->pixel_format, frame->data, frame->width,
+                                            frame->height, quality, wrapper->jpeg_packet,
+                                            capacity, &written, ignored, sizeof(ignored));
+            if (status != ONEKVM_VIDEO_RESOURCE_BUFFER_TOO_SMALL || quality == 1)
+                break;
+            quality = quality > 5 ? quality - 5 : 1;
+            wrapper->jpeg_quality_limit = quality;
+            wrapper->jpeg_quality_frames = 0;
+        }
         if (status != ONEKVM_VIDEO_RESOURCE_OK) {
+            wrapper->jpeg_quality_frames = 0;
+            onekvm_set_error(error, error_capacity, ignored);
             return status;
         }
-        wrapper->jpeg_packet_size = written;
+        if (wrapper->jpeg_quality_limit < requested && ++wrapper->jpeg_quality_frames >= 120) {
+            wrapper->jpeg_quality_limit++;
+            wrapper->jpeg_quality_frames = 0;
+        }
         packet->data = wrapper->jpeg_packet;
         packet->data_size = written;
         packet->codec = ONEKVM_VIDEO_CODEC_MJPEG;
@@ -349,9 +426,7 @@ static int32_t encoder_allocate(const struct onekvm_video_encoder_allocation_req
             onekvm_set_error(error, error_capacity, "allocate JPEG encoder");
             return ONEKVM_VIDEO_RESOURCE_NO_MEMORY;
         }
-        wrapper->kind = ONEKVM_ENCODER_KIND_JPEG;
-        wrapper->config = request->config;
-        wrapper->config.codec = ONEKVM_VIDEO_CODEC_MJPEG;
+        configure_jpeg_encoder(wrapper, &request->config);
     } else {
         if (encoder_create(&request->config, (void **)&wrapper, error, error_capacity) != 0) {
             return ONEKVM_VIDEO_RESOURCE_NO_MEMORY;
@@ -475,12 +550,8 @@ static int32_t source_snapshot(void *opaque, const struct onekvm_video_snapshot_
     return ONEKVM_VIDEO_RESOURCE_OK;
 }
 
-static void encoder_destroy(void *opaque)
+static void encoder_release(struct v4l2_encoder *wrapper)
 {
-    struct v4l2_encoder *wrapper = opaque;
-    if (wrapper == NULL) {
-        return;
-    }
     pthread_mutex_lock(&g_resource_lock);
     if (wrapper->kind == ONEKVM_ENCODER_KIND_JPEG) {
         if (g_active_jpeg > 0) {
@@ -496,7 +567,15 @@ static void encoder_destroy(void *opaque)
         onekvm_x264_encoder_destroy(wrapper->impl);
     }
     free(wrapper->jpeg_packet);
-    free(wrapper);
+}
+
+static void encoder_destroy(void *opaque)
+{
+    struct v4l2_encoder *wrapper = opaque;
+    if (wrapper != NULL) {
+        encoder_release(wrapper);
+        free(wrapper);
+    }
 }
 
 static const struct onekvm_video_backend_v1 kBackend = {

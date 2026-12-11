@@ -13,9 +13,10 @@ struct onekvm_v4l2_transform_config {
     uint32_t left, top, crop_width, crop_height;
     uint32_t output_width, output_height;
     uint32_t colorspace, ycbcr_enc, quantization, xfer_func;
-    /* CAPTURE pixel format: 0 selects RGB565 (colour conversion). V4L2_PIX_FMT_YUYV
-     * keeps the source colour space and only scales. */
+    /* CAPTURE pixel format: 0 selects RGB565. YUYV keeps the source colour
+     * space unless output_colorspace requests an explicit conversion. */
     uint32_t output_pixel_format;
+    uint32_t output_colorspace, output_ycbcr_enc, output_quantization;
 };
 struct onekvm_v4l2_transform_frame {
     const uint8_t *data;

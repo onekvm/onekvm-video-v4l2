@@ -1,15 +1,15 @@
 {
   "id": "generic-v4l2-device",
   "name": "Generic V4L2 device backend",
-  "description": "Provides in-process V4L2 video capture with software H.264 encoding, plus USB HID and virtual-media capabilities.",
+  "description": "Provides V4L2 video capture, software H.264 and MJPEG encoding, USB HID, and virtual media.",
   "i18n": {
     "default": {
       "name": "Generic V4L2 device backend",
-      "description": "Provides in-process V4L2 video capture with software H.264 encoding, plus USB HID and virtual-media capabilities."
+      "description": "Provides V4L2 video capture, software H.264 and MJPEG encoding, USB HID, and virtual media."
     },
     "zh": {
       "name": "通用 V4L2 设备后端",
-      "description": "在 OneKVM 主进程内提供 V4L2 视频采集和软件 H.264 编码，以及 USB HID 和虚拟媒体能力。"
+      "description": "提供 V4L2 视频采集、H.264 和 MJPEG 软件编码，以及 USB HID 和虚拟媒体。"
     }
   },
   "kind": "device",
