@@ -13,6 +13,9 @@ USB gadget code.
 
 - Captures NV12 or YUV420P frames from a V4L2 device (default `/dev/video0`).
 - Encodes H.264 (AUTO selects H.264) with Annex-B NAL units.
+- Encodes primary MJPEG in software. Each packet is a complete JPEG.
+  Frames that exceed the geometry-based budget are re-encoded at lower
+  quality within the 4 MiB minus one byte Tight transport limit.
 - Advertises 1080p60, 720p60, and 480p30 output profiles.
 - Maps configured height `1080` / `720` / `480` to those sizes; height `0`
   keeps the device's current format.
