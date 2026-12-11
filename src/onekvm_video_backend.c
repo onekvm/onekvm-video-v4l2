@@ -11,6 +11,7 @@
 #include <stdlib.h>
 
 #define ONEKVM_ENCODER_KIND_JPEG 3
+#define JPEG_PACKET_LIMIT ((4u << 20) - 1)
 
 struct v4l2_encoder {
     int kind;
@@ -24,6 +25,11 @@ struct v4l2_encoder {
     int32_t alloc_height;
     uint32_t alloc_pixel_format;
     uint8_t *jpeg_packet;
+    size_t jpeg_capacity;
+    int jpeg_width;
+    int jpeg_height;
+    int jpeg_quality_limit;
+    unsigned jpeg_quality_frames;
 };
 
 static pthread_mutex_t g_resource_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -186,10 +192,8 @@ static int32_t encoder_encode(void *opaque, const struct onekvm_video_frame_v1 *
     }
     if (wrapper->kind == ONEKVM_ENCODER_KIND_JPEG) {
         size_t written = 0;
-        const size_t capacity = 2u << 20;
         size_t expected;
         int32_t status;
-        int quality;
 
         if (frame == NULL || packet == NULL || frame->data == NULL ||
             frame->struct_size < sizeof(*frame) || packet->struct_size < sizeof(*packet)) {
@@ -205,19 +209,48 @@ static int32_t encoder_encode(void *opaque, const struct onekvm_video_frame_v1 *
             onekvm_set_error(error, error_capacity, "JPEG input frame is too small");
             return ONEKVM_VIDEO_RESOURCE_INVALID;
         }
-        if (wrapper->jpeg_packet == NULL) {
-            wrapper->jpeg_packet = malloc(capacity);
-            if (wrapper->jpeg_packet == NULL) {
+        /* Two bytes per pixel plus header space. Tight and Web multipart
+         * share the packet, so respect the smaller transport limit. */
+        const uint64_t budget = (uint64_t)frame->width * frame->height * 2 + 4096;
+        const size_t capacity = budget < JPEG_PACKET_LIMIT ? budget : JPEG_PACKET_LIMIT;
+        if (capacity > wrapper->jpeg_capacity) {
+            uint8_t *new_packet = realloc(wrapper->jpeg_packet, capacity);
+            if (new_packet == NULL) {
                 onekvm_set_error(error, error_capacity, "allocate JPEG packet");
                 return ONEKVM_VIDEO_RESOURCE_NO_MEMORY;
             }
+            wrapper->jpeg_packet = new_packet;
+            wrapper->jpeg_capacity = capacity;
         }
-        quality = 55 + (int)(onekvm_clamp_quality(wrapper->config.quality_factor) * 35.0);
-        status = onekvm_jpeg_encode_yuv(frame->pixel_format, frame->data, frame->width,
-                                        frame->height, quality, wrapper->jpeg_packet,
-                                        capacity, &written, error, error_capacity);
+        if (frame->width != wrapper->jpeg_width || frame->height != wrapper->jpeg_height) {
+            wrapper->jpeg_width = frame->width;
+            wrapper->jpeg_height = frame->height;
+            wrapper->jpeg_quality_limit = 90;
+            wrapper->jpeg_quality_frames = 0;
+        }
+        const int requested =
+            55 + (int)(onekvm_clamp_quality(wrapper->config.quality_factor) * 35.0);
+        int quality = requested < wrapper->jpeg_quality_limit
+            ? requested : wrapper->jpeg_quality_limit;
+
+        for (;;) {
+            status = onekvm_jpeg_encode_yuv(frame->pixel_format, frame->data, frame->width,
+                                            frame->height, quality, wrapper->jpeg_packet,
+                                            capacity, &written, ignored, sizeof(ignored));
+            if (status != ONEKVM_VIDEO_RESOURCE_BUFFER_TOO_SMALL || quality == 1)
+                break;
+            quality = quality > 5 ? quality - 5 : 1;
+            wrapper->jpeg_quality_limit = quality;
+            wrapper->jpeg_quality_frames = 0;
+        }
         if (status != ONEKVM_VIDEO_RESOURCE_OK) {
+            wrapper->jpeg_quality_frames = 0;
+            onekvm_set_error(error, error_capacity, ignored);
             return status;
+        }
+        if (wrapper->jpeg_quality_limit < requested && ++wrapper->jpeg_quality_frames >= 120) {
+            wrapper->jpeg_quality_limit++;
+            wrapper->jpeg_quality_frames = 0;
         }
         packet->data = wrapper->jpeg_packet;
         packet->data_size = written;
