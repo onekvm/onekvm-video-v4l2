@@ -74,5 +74,6 @@ if(BUILD_TESTING)
 
     onekvm_add_backend_test(abi-smoke tests/abi-smoke.c)
     onekvm_add_backend_test(x264-encode-test tests/x264-encode-test.c)
+    onekvm_add_backend_test(mjpeg-encode-test tests/mjpeg-encode-test.c)
     onekvm_add_backend_test(vivid-capture-test tests/vivid-capture-test.c)
 endif()
